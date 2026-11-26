@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Frontend build
+dist/
+dist-ssr/
+*.local
+
+# Tauri / Rust build artifacts
+src-tauri/target/
+src-tauri/WixTools/
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
