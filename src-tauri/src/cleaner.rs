@@ -5,14 +5,25 @@ use std::process::Command;
 use crate::models::{CleanResult, UninstallMethod, UninstallRequest};
 use crate::scanner::cache_matcher::path_size;
 
+fn normalize_for_compare(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+        PathBuf::from(stripped)
+    } else {
+        resolved
+    }
+}
+
 /// Ensures we never delete critical system directories or root/home directories themselves.
 pub fn is_safe_path_to_remove(target: &Path) -> bool {
-    let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    if canonical.parent().is_none() {
+    let canonical = normalize_for_compare(target);
+    if canonical.parent().is_none() || target.parent().is_none() {
         return false; // Root directory `/` or `C:\`
     }
 
-    let s = canonical.to_string_lossy();
+    let raw_str = target.to_string_lossy();
+    let canon_str = canonical.to_string_lossy();
     let forbidden_exact = [
         "/",
         "/bin",
@@ -20,6 +31,7 @@ pub fn is_safe_path_to_remove(target: &Path) -> bool {
         "/dev",
         "/etc",
         "/home",
+        "/System/Volumes/Data/home",
         "/lib",
         "/lib64",
         "/opt",
@@ -35,8 +47,14 @@ pub fn is_safe_path_to_remove(target: &Path) -> bool {
         "/System",
         "/Library",
         "/Users",
+        "C:\\Windows",
+        "C:\\Program Files",
+        "C:\\Program Files (x86)",
+        "C:\\Users",
     ];
-    if forbidden_exact.iter().any(|f| s.as_ref() == *f) {
+    if forbidden_exact.iter().any(|f| {
+        raw_str.eq_ignore_ascii_case(f) || canon_str.eq_ignore_ascii_case(f)
+    }) {
         return false;
     }
 
@@ -56,7 +74,8 @@ pub fn is_safe_path_to_remove(target: &Path) -> bool {
             home.join("Library/Application Support"),
         ];
         for p in protected_user_roots {
-            if canonical == p {
+            let p_canon = normalize_for_compare(&p);
+            if target == p || canonical == p_canon {
                 return false;
             }
         }
@@ -285,10 +304,13 @@ mod tests {
         assert!(!is_safe_path_to_remove(Path::new("/")));
         assert!(!is_safe_path_to_remove(Path::new("/usr")));
         assert!(!is_safe_path_to_remove(Path::new("/home")));
+        assert!(!is_safe_path_to_remove(Path::new("C:\\Windows")));
         if let Some(home) = dirs::home_dir() {
             assert!(!is_safe_path_to_remove(&home));
             assert!(!is_safe_path_to_remove(&home.join(".cache")));
-            assert!(is_safe_path_to_remove(&home.join(".cache/obsidian")));
+            assert!(is_safe_path_to_remove(
+                &home.join(".cache").join("obsidian")
+            ));
         }
     }
 
