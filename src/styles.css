@@ -77,8 +77,11 @@ body {
 .shell {
   display: grid;
   grid-template-columns: 248px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   width: 100%;
   height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .shell.with-inspector {
@@ -93,6 +96,8 @@ body {
   flex-direction: column;
   padding: 18px 14px;
   gap: 18px;
+  min-height: 0;
+  height: 100%;
   overflow-y: auto;
 }
 
@@ -258,7 +263,9 @@ body {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   height: 100%;
+  overflow: hidden;
   background: var(--bg-app);
 }
 
@@ -270,6 +277,7 @@ body {
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .search-wrap {
@@ -409,7 +417,10 @@ body {
 /* App List */
 .list-container {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
   padding: 14px 18px 24px;
 }
 
@@ -608,6 +619,7 @@ body {
   border-left: 1px solid var(--border);
   display: flex;
   flex-direction: column;
+  min-height: 0;
   height: 100%;
   overflow: hidden;
 }
@@ -619,6 +631,7 @@ body {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .inspector-header h2 {
@@ -630,7 +643,9 @@ body {
 
 .inspector-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   padding: 14px 16px;
   display: flex;
   flex-direction: column;
@@ -726,6 +741,7 @@ body {
   display: flex;
   gap: 8px;
   background: var(--bg-sidebar);
+  flex-shrink: 0;
 }
 
 .inspector-footer .btn {
