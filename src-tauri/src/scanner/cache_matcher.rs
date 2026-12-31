@@ -88,8 +88,8 @@ pub fn path_size(path: &Path) -> u64 {
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
         .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
         .map(|m| m.len())
         .sum()
 }
@@ -316,26 +316,53 @@ pub fn split_embedded_caches(
         return;
     }
 
-    let mut embedded_cache_total = 0u64;
-    for sub in EMBEDDED_CACHE_SUBDIRS {
-        let sub_path = app_config_dir.join(sub);
-        if sub_path.exists() {
-            let size = path_size(&sub_path);
-            if size > 0 {
-                embedded_cache_total += size;
-                matched_tracker.insert(sub_path.clone());
-                cache_entries.push(AppPathEntry {
-                    path: sub_path.to_string_lossy().to_string(),
-                    kind: PathKind::Cache,
-                    size_bytes: size,
-                    exists: true,
-                    description: format!("Cache interno ({sub})"),
-                });
+    // Collect existing embedded cache subdir prefixes for single-pass attribution.
+    let mut cache_sizes: Vec<(&str, PathBuf, u64)> = EMBEDDED_CACHE_SUBDIRS
+        .iter()
+        .filter_map(|sub| {
+            let p = app_config_dir.join(sub);
+            p.exists().then_some((*sub, p, 0u64))
+        })
+        .collect();
+
+    let mut total_dir_size = 0u64;
+    for entry in WalkDir::new(app_config_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let len = meta.len();
+        total_dir_size += len;
+        let path = entry.path();
+        for (_, sub_path, size) in &mut cache_sizes {
+            if path.starts_with(&*sub_path) {
+                *size += len;
+                break;
             }
         }
     }
 
-    let total_dir_size = path_size(app_config_dir);
+    let mut embedded_cache_total = 0u64;
+    for (sub, sub_path, size) in cache_sizes {
+        if size > 0 {
+            embedded_cache_total += size;
+            matched_tracker.insert(sub_path.clone());
+            cache_entries.push(AppPathEntry {
+                path: sub_path.to_string_lossy().to_string(),
+                kind: PathKind::Cache,
+                size_bytes: size,
+                exists: true,
+                description: format!("Cache interno ({sub})"),
+            });
+        }
+    }
+
     let remaining_config = total_dir_size.saturating_sub(embedded_cache_total);
     if remaining_config > 0 {
         matched_tracker.insert(app_config_dir.to_path_buf());

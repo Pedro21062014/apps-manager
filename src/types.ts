@@ -82,3 +82,13 @@ export interface UninstallRequest {
   move_to_trash: boolean;
   extra_paths_to_delete: string[];
 }
+
+export interface OperationProgress {
+  phase: string;
+  app_name: string;
+  message: string;
+  current: number;
+  total: number;
+  percent: number;
+  indeterminate: boolean;
+}

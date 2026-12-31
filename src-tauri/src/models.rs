@@ -96,3 +96,14 @@ pub struct UninstallRequest {
     pub move_to_trash: bool,
     pub extra_paths_to_delete: Vec<String>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OperationProgress {
+    pub phase: String,
+    pub app_name: String,
+    pub message: String,
+    pub current: usize,
+    pub total: usize,
+    pub percent: u8,
+    pub indeterminate: bool,
+}

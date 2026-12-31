@@ -2,21 +2,46 @@ mod cleaner;
 mod models;
 mod scanner;
 
+use tauri::Emitter;
+
 use models::{CleanResult, ScanSummary, UninstallRequest};
 
 #[tauri::command]
-fn scan_system_apps() -> ScanSummary {
-    scanner::scan_all_apps()
+async fn scan_system_apps() -> Result<ScanSummary, String> {
+    tauri::async_runtime::spawn_blocking(scanner::scan_all_apps)
+        .await
+        .map_err(|e| format!("Erro interno ao escanear aplicativos: {e}"))
 }
 
 #[tauri::command]
-fn clear_cache_paths(paths: Vec<String>, move_to_trash: bool) -> CleanResult {
-    cleaner::clear_paths(paths, move_to_trash)
+async fn clear_cache_paths(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+    move_to_trash: bool,
+    label: Option<String>,
+) -> Result<CleanResult, String> {
+    let op_label = label.unwrap_or_else(|| "Cache".to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        cleaner::clear_paths_with_progress(paths, move_to_trash, &op_label, |progress| {
+            let _ = app.emit("operation-progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Erro interno ao limpar cache: {e}"))
 }
 
 #[tauri::command]
-fn uninstall_or_delete_app(request: UninstallRequest) -> Result<CleanResult, String> {
-    cleaner::uninstall_or_delete_app(request)
+async fn uninstall_or_delete_app(
+    app: tauri::AppHandle,
+    request: UninstallRequest,
+) -> Result<CleanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cleaner::uninstall_or_delete_app_with_progress(request, |progress| {
+            let _ = app.emit("operation-progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| format!("Erro interno ao remover aplicativo: {e}"))?
 }
 
 #[tauri::command]

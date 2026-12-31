@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::models::{CleanResult, UninstallMethod, UninstallRequest};
+use crate::models::{CleanResult, OperationProgress, UninstallMethod, UninstallRequest};
 use crate::scanner::cache_matcher::path_size;
 
 fn normalize_for_compare(path: &Path) -> PathBuf {
@@ -111,12 +111,60 @@ fn remove_single_path(path: &Path, move_to_trash: bool) -> Result<u64, String> {
     Ok(size)
 }
 
+fn display_item_name(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw)
+        .to_string()
+}
+
+fn calc_percent(current: usize, total: usize) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    ((current.min(total) as f64 / total as f64) * 100.0).round() as u8
+}
+
+#[allow(dead_code)]
 pub fn clear_paths(paths: Vec<String>, move_to_trash: bool) -> CleanResult {
+    clear_paths_with_progress(paths, move_to_trash, "Cache", |_| {})
+}
+
+pub fn clear_paths_with_progress(
+    paths: Vec<String>,
+    move_to_trash: bool,
+    label: &str,
+    mut on_progress: impl FnMut(OperationProgress),
+) -> CleanResult {
     let mut removed_paths = Vec::new();
     let mut failed_paths = Vec::new();
     let mut freed_bytes = 0u64;
+    let total = paths.len();
 
-    for raw in paths {
+    on_progress(OperationProgress {
+        phase: "clean".to_string(),
+        app_name: label.to_string(),
+        message: format!("Preparando limpeza de {total} item(ns)..."),
+        current: 0,
+        total,
+        percent: if total == 0 { 100 } else { 5 },
+        indeterminate: false,
+    });
+
+    for (idx, raw) in paths.into_iter().enumerate() {
+        let item_name = display_item_name(&raw);
+        on_progress(OperationProgress {
+            phase: "clean".to_string(),
+            app_name: label.to_string(),
+            message: format!("Removendo {item_name} ({}/{total})...", idx + 1),
+            current: idx,
+            total,
+            percent: calc_percent(idx, total),
+            indeterminate: false,
+        });
+
         let p = PathBuf::from(&raw);
         match remove_single_path(&p, move_to_trash) {
             Ok(sz) => {
@@ -128,6 +176,16 @@ pub fn clear_paths(paths: Vec<String>, move_to_trash: bool) -> CleanResult {
             }
         }
     }
+
+    on_progress(OperationProgress {
+        phase: "done".to_string(),
+        app_name: label.to_string(),
+        message: "Limpeza concluída!".to_string(),
+        current: total,
+        total,
+        percent: 100,
+        indeterminate: false,
+    });
 
     let message = if failed_paths.is_empty() {
         format!("{} item(ns) removido(s) com sucesso.", removed_paths.len())
@@ -147,13 +205,45 @@ pub fn clear_paths(paths: Vec<String>, move_to_trash: bool) -> CleanResult {
     }
 }
 
-pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, String> {
+pub fn uninstall_or_delete_app_with_progress(
+    req: UninstallRequest,
+    mut on_progress: impl FnMut(OperationProgress),
+) -> Result<CleanResult, String> {
     let mut removed_paths = Vec::new();
     let mut failed_paths = Vec::new();
     let mut freed_bytes = 0u64;
 
+    let has_main_step = req.uninstall_method != UninstallMethod::CacheOnly;
+    let total_steps = (if has_main_step { 1 } else { 0 }) + req.extra_paths_to_delete.len();
+    let total_steps = total_steps.max(1);
+    let mut completed_steps = 0usize;
+
+    on_progress(OperationProgress {
+        phase: "uninstall".to_string(),
+        app_name: req.name.clone(),
+        message: format!("Preparando remoção de {}...", req.name),
+        current: 0,
+        total: total_steps,
+        percent: 5,
+        indeterminate: false,
+    });
+
     match req.uninstall_method {
         UninstallMethod::TrashOrDeleteFile | UninstallMethod::MacBundle => {
+            let item_name = display_item_name(&req.install_path);
+            on_progress(OperationProgress {
+                phase: "uninstall".to_string(),
+                app_name: req.name.clone(),
+                message: if req.move_to_trash {
+                    format!("Movendo {item_name} para a Lixeira...")
+                } else {
+                    format!("Apagando {item_name}...")
+                },
+                current: 0,
+                total: total_steps,
+                percent: calc_percent(0, total_steps).max(8),
+                indeterminate: true,
+            });
             let target = PathBuf::from(&req.install_path);
             match remove_single_path(&target, req.move_to_trash) {
                 Ok(sz) => {
@@ -162,12 +252,22 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
                 }
                 Err(e) => failed_paths.push(format!("{}: {e}", req.install_path)),
             }
+            completed_steps += 1;
         }
         UninstallMethod::DpkgApt => {
             let pkg = req
                 .package_id
                 .as_deref()
                 .ok_or_else(|| "Pacote DEB não identificado".to_string())?;
+            on_progress(OperationProgress {
+                phase: "uninstall".to_string(),
+                app_name: req.name.clone(),
+                message: format!("Desinstalando pacote DEB ({pkg}) via apt-get..."),
+                current: 0,
+                total: total_steps,
+                percent: 25,
+                indeterminate: true,
+            });
             let status = Command::new("pkexec")
                 .args(["apt-get", "remove", "-y", pkg])
                 .status()
@@ -178,12 +278,22 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
                 ));
             }
             removed_paths.push(format!("Pacote DEB: {pkg}"));
+            completed_steps += 1;
         }
         UninstallMethod::Flatpak => {
             let app_id = req
                 .package_id
                 .as_deref()
                 .ok_or_else(|| "ID Flatpak não identificado".to_string())?;
+            on_progress(OperationProgress {
+                phase: "uninstall".to_string(),
+                app_name: req.name.clone(),
+                message: format!("Desinstalando Flatpak ({app_id})..."),
+                current: 0,
+                total: total_steps,
+                percent: 25,
+                indeterminate: true,
+            });
             let status = Command::new("flatpak")
                 .args(["uninstall", "-y", app_id])
                 .status()
@@ -192,12 +302,22 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
                 return Err(format!("Falha ao desinstalar Flatpak '{app_id}'."));
             }
             removed_paths.push(format!("Flatpak: {app_id}"));
+            completed_steps += 1;
         }
         UninstallMethod::Snap => {
             let snap_name = req
                 .package_id
                 .as_deref()
                 .ok_or_else(|| "Nome Snap não identificado".to_string())?;
+            on_progress(OperationProgress {
+                phase: "uninstall".to_string(),
+                app_name: req.name.clone(),
+                message: format!("Removendo Snap ({snap_name})..."),
+                current: 0,
+                total: total_steps,
+                percent: 25,
+                indeterminate: true,
+            });
             let status = Command::new("pkexec")
                 .args(["snap", "remove", snap_name])
                 .status()
@@ -206,12 +326,22 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
                 return Err(format!("Falha ao remover Snap '{snap_name}'."));
             }
             removed_paths.push(format!("Snap: {snap_name}"));
+            completed_steps += 1;
         }
         UninstallMethod::WindowsUninstaller => {
             let cmd_str = req
                 .uninstall_command
                 .as_deref()
                 .ok_or_else(|| "Comando de desinstalação Windows indisponível.".to_string())?;
+            on_progress(OperationProgress {
+                phase: "uninstall".to_string(),
+                app_name: req.name.clone(),
+                message: format!("Executando desinstalador do Windows para {}...", req.name),
+                current: 0,
+                total: total_steps,
+                percent: 25,
+                indeterminate: true,
+            });
             #[cfg(target_os = "windows")]
             {
                 let status = Command::new("cmd")
@@ -222,6 +352,7 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
                     return Err("Desinstalador Windows retornou erro ou foi cancelado.".to_string());
                 }
                 removed_paths.push(format!("Desinstalador: {}", req.name));
+                completed_steps += 1;
             }
             #[cfg(not(target_os = "windows"))]
             {
@@ -234,6 +365,20 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
 
     // Remove selected extra cache/config/desktop integration paths
     for extra in req.extra_paths_to_delete {
+        let item_name = display_item_name(&extra);
+        on_progress(OperationProgress {
+            phase: "uninstall".to_string(),
+            app_name: req.name.clone(),
+            message: format!(
+                "Limpando resíduo: {item_name} ({}/{total_steps})...",
+                completed_steps + 1
+            ),
+            current: completed_steps,
+            total: total_steps,
+            percent: calc_percent(completed_steps, total_steps),
+            indeterminate: false,
+        });
+
         let p = PathBuf::from(&extra);
         match remove_single_path(&p, req.move_to_trash) {
             Ok(sz) => {
@@ -242,7 +387,18 @@ pub fn uninstall_or_delete_app(req: UninstallRequest) -> Result<CleanResult, Str
             }
             Err(e) => failed_paths.push(format!("{extra}: {e}")),
         }
+        completed_steps += 1;
     }
+
+    on_progress(OperationProgress {
+        phase: "done".to_string(),
+        app_name: req.name.clone(),
+        message: format!("'{}' removido com sucesso!", req.name),
+        current: total_steps,
+        total: total_steps,
+        percent: 100,
+        indeterminate: false,
+    });
 
     let message = format!(
         "Ação concluída para '{}': {} item(ns) removido(s).",

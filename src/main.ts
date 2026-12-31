@@ -1,10 +1,12 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { DEMO_SUMMARY } from "./mockData";
 import type {
   AppEntry,
   AppFormat,
   CleanResult,
+  OperationProgress,
   ScanSummary,
   UninstallRequest,
 } from "./types";
@@ -35,6 +37,7 @@ interface AppState {
   confirmBulkCache: boolean;
   includeCacheOnDelete: boolean;
   includeConfigOnDelete: boolean;
+  progress: OperationProgress | null;
   toast: string | null;
 }
 
@@ -54,10 +57,12 @@ const state: AppState = {
   confirmBulkCache: false,
   includeCacheOnDelete: true,
   includeConfigOnDelete: false,
+  progress: null,
   toast: null,
 };
 
 let toastTimer: number | null = null;
+let progressListenerStarted = false;
 
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -158,9 +163,67 @@ function selectApp(app: AppEntry | null) {
   render();
 }
 
-async function scanApps() {
-  state.loading = true;
-  render();
+function updateProgressDom(p: OperationProgress) {
+  state.progress = p;
+  const fill = document.getElementById("progress-fill");
+  if (!fill) {
+    render();
+    return;
+  }
+  const titleEl = document.getElementById("progress-title");
+  const pctEl = document.getElementById("progress-percent");
+  const msgEl = document.getElementById("progress-message");
+  const stepEl = document.getElementById("progress-step");
+
+  if (titleEl) {
+    titleEl.textContent =
+      p.phase === "clean"
+        ? `Limpando ${p.app_name}`
+        : `Removendo ${p.app_name}`;
+  }
+  fill.classList.toggle("indeterminate", p.indeterminate);
+  fill.style.width = `${p.indeterminate ? 42 : Math.max(0, Math.min(100, p.percent))}%`;
+  if (pctEl) {
+    pctEl.textContent = p.indeterminate ? "..." : `${p.percent}%`;
+  }
+  if (msgEl) {
+    msgEl.textContent = p.message;
+  }
+  if (stepEl) {
+    stepEl.textContent = p.total > 0 ? `${Math.min(p.current + (p.phase === "done" ? 0 : 1), p.total)}/${p.total}` : "";
+  }
+}
+
+async function setupProgressListener() {
+  if (!isTauriRuntime() || progressListenerStarted) return;
+  progressListenerStarted = true;
+  try {
+    await listen<OperationProgress>("operation-progress", (event) => {
+      updateProgressDom(event.payload);
+    });
+  } catch {
+    progressListenerStarted = false;
+  }
+}
+
+function recalcSummaryTotals() {
+  if (!state.summary) return;
+  state.summary.total_apps = state.summary.apps.length;
+  state.summary.total_app_bytes = state.summary.apps.reduce(
+    (sum, a) => sum + a.app_size_bytes,
+    0
+  );
+  state.summary.total_cache_bytes = state.summary.apps.reduce(
+    (sum, a) => sum + a.cache_size_bytes,
+    0
+  );
+}
+
+async function scanApps(showLoadingState = true) {
+  if (showLoadingState) {
+    state.loading = true;
+    render();
+  }
 
   try {
     if (isTauriRuntime()) {
@@ -186,6 +249,15 @@ async function scanApps() {
 async function clearCachePaths(paths: string[], label: string) {
   if (paths.length === 0 || state.busy) return;
   state.busy = true;
+  state.progress = {
+    phase: "clean",
+    app_name: label,
+    message: `Preparando limpeza de ${paths.length} item(ns)...`,
+    current: 0,
+    total: paths.length,
+    percent: 5,
+    indeterminate: false,
+  };
   render();
 
   try {
@@ -193,11 +265,21 @@ async function clearCachePaths(paths: string[], label: string) {
       const res = await invoke<CleanResult>("clear_cache_paths", {
         paths,
         moveToTrash: state.moveToTrash,
+        label,
       });
+      updateProgressDom({
+        phase: "clean",
+        app_name: label,
+        message: "Atualizando lista de aplicativos...",
+        current: paths.length,
+        total: paths.length,
+        percent: 98,
+        indeterminate: true,
+      });
+      await scanApps(false);
       showToast(
         `${label}: ${formatBytes(res.freed_bytes)} liberados (${res.removed_paths.length} item(ns)).`
       );
-      await scanApps();
     } else {
       // Preview mode simulation
       let freed = 0;
@@ -215,16 +297,14 @@ async function clearCachePaths(paths: string[], label: string) {
             0
           );
         }
-        state.summary.total_cache_bytes = state.summary.apps.reduce(
-          (sum, a) => sum + a.cache_size_bytes,
-          0
-        );
+        recalcSummaryTotals();
       }
       showToast(`${label} (preview): ${formatBytes(freed)} liberados.`);
     }
   } catch (err) {
     showToast(`Erro ao limpar cache: ${String(err)}`);
   } finally {
+    state.progress = null;
     state.busy = false;
     render();
   }
@@ -243,8 +323,20 @@ async function confirmDeleteApp() {
     extraPaths.push(...app.config_entries.map((c) => c.path));
   }
 
+  const totalSteps =
+    (app.uninstall_method !== "CacheOnly" ? 1 : 0) + extraPaths.length;
+
   state.busy = true;
   state.confirmApp = null;
+  state.progress = {
+    phase: "uninstall",
+    app_name: app.name,
+    message: `Iniciando remoção de ${app.name}...`,
+    current: 0,
+    total: Math.max(1, totalSteps),
+    percent: 5,
+    indeterminate: true,
+  };
   render();
 
   try {
@@ -262,21 +354,34 @@ async function confirmDeleteApp() {
       const res = await invoke<CleanResult>("uninstall_or_delete_app", {
         request,
       });
-      showToast(
-        `${res.message} (${formatBytes(res.freed_bytes)} recuperados).`
-      );
+
+      // Remove immediately from local list for snappy feedback
+      if (state.summary) {
+        state.summary.apps = state.summary.apps.filter((a) => a.id !== app.id);
+        recalcSummaryTotals();
+      }
       if (state.selectedId === app.id) {
         state.selectedId = null;
       }
-      await scanApps();
+
+      updateProgressDom({
+        phase: "uninstall",
+        app_name: app.name,
+        message: "Atualizando lista de aplicativos...",
+        current: Math.max(1, totalSteps),
+        total: Math.max(1, totalSteps),
+        percent: 98,
+        indeterminate: true,
+      });
+      await scanApps(false);
+      showToast(
+        `${res.message} (${formatBytes(res.freed_bytes)} recuperados).`
+      );
     } else {
+      await new Promise((r) => window.setTimeout(r, 400));
       if (state.summary) {
         state.summary.apps = state.summary.apps.filter((a) => a.id !== app.id);
-        state.summary.total_apps = state.summary.apps.length;
-        state.summary.total_cache_bytes = state.summary.apps.reduce(
-          (sum, a) => sum + a.cache_size_bytes,
-          0
-        );
+        recalcSummaryTotals();
       }
       if (state.selectedId === app.id) {
         state.selectedId = null;
@@ -286,6 +391,7 @@ async function confirmDeleteApp() {
   } catch (err) {
     showToast(`Falha ao remover "${app.name}": ${String(err)}`);
   } finally {
+    state.progress = null;
     state.busy = false;
     render();
   }
@@ -737,6 +843,44 @@ function renderInspector(app: AppEntry): string {
 }
 
 function renderModal(): string {
+  if (state.progress) {
+    const p = state.progress;
+    const width = p.indeterminate
+      ? 42
+      : Math.max(0, Math.min(100, p.percent));
+    const title =
+      p.phase === "clean"
+        ? `Limpando ${p.app_name}`
+        : `Removendo ${p.app_name}`;
+    const stepText =
+      p.total > 0
+        ? `${Math.min(p.current + (p.phase === "done" ? 0 : 1), p.total)}/${p.total}`
+        : "";
+    return `
+      <div class="modal-backdrop" id="progress-backdrop">
+        <div class="modal progress-modal" role="status" aria-live="polite">
+          <div class="progress-header">
+            <h3 id="progress-title">${escapeHtml(title)}</h3>
+            <span class="progress-percent" id="progress-percent">${
+              p.indeterminate ? "..." : `${p.percent}%`
+            }</span>
+          </div>
+          <div class="progress-track">
+            <div
+              class="progress-fill ${p.indeterminate ? "indeterminate" : ""}"
+              id="progress-fill"
+              style="width: ${width}%"
+            ></div>
+          </div>
+          <div class="progress-meta">
+            <span id="progress-message">${escapeHtml(p.message)}</span>
+            <span class="progress-step" id="progress-step">${stepText}</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   if (state.confirmBulkCache && state.summary) {
     const allCachePaths = state.summary.apps.flatMap((a) =>
       a.cache_entries.map((c) => c.path)
@@ -999,4 +1143,5 @@ function attachEvents() {
     });
 }
 
+void setupProgressListener();
 void scanApps();
