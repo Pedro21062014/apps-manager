@@ -1,6 +1,6 @@
 [package]
 name = "apps-manager"
-version = "0.1.0"
+version = "0.2.0"
 description = "Gerenciador simples de aplicativos e limpeza de cache (AppImage, DEB, EXE, DMG, Flatpak e Snap)"
 authors = ["Pedro21062014"]
 edition = "2021"
